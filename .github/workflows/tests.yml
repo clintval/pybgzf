@@ -105,4 +105,6 @@ jobs:
           enable-cache: "false"
 
       - name: Test the library
+        env:
+          MATURIN_PEP517_ARGS: ${{ startsWith(matrix.python-version, '3.15') && '--features python,pyo3/abi3t-py315' || '' }}
         run: uv run --locked poe check-tests
