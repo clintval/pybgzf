@@ -456,6 +456,8 @@ def test_opening_a_pipe_releases_the_interpreter(
     writer = next(file for file in files if isinstance(file, BgzfWriter))
     writer.write(record(0))
     writer.close()
+    with pytest.raises(OSError, match="not seekable"):
+        reader.seek(0)
     assert reader.readall() == record(0)
     reader.close()
 

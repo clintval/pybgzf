@@ -37,7 +37,13 @@ class BgzfReader(io.RawIOBase):
     `tell()` returns one and `seek()` accepts one, but `seekable()` is False because virtual
     offsets cannot be added to or subtracted from like byte offsets.
     Data that ends without the BGZF end-of-file marker is read, with a `TruncatedWarning`.
-    After an error, such as a corrupt block, further reads raise until `seek()` succeeds.
+    After an error, such as a corrupt block, further reads raise until `seek()` succeeds. To lose
+    nothing, seek to a position from before the read that raised.
+    When a non-blocking source has no data yet, a read raises `BlockingIOError`, after one that
+    returns what was already read, if anything; only `b""` means the end. Reading can go on from
+    there without a `seek()` only with one thread, and only if the source stopped between blocks.
+    Do not read on with `readlines()`, or through an `io.BufferedReader` or `io.TextIOWrapper`,
+    which drop what they hold when a read raises.
     Threads sharing a reader take turns, as with the standard library's buffered files.
 
     Args:
@@ -144,10 +150,13 @@ def reader(
     The encoding defaults to UTF-8, and `errors` and `newline` work as in `io.TextIOWrapper`.
     As with any `io.TextIOWrapper`, threads must not share the file, since they may lose or repeat
     lines; share a `BgzfReader` instead.
+    A non-blocking source that has no data yet raises `BlockingIOError`, and further reads raise;
+    use a `BgzfReader` to read on.
     """
     encoding = codecs.lookup("utf-8" if encoding is None else encoding).name
     raw = BgzfReader(src, threads=threads)
     try:
+        raw._inner.fail_when_blocked()  # pyright: ignore[reportPrivateUsage]
         buffered = io.BufferedReader(raw, buffer_size=_TEXT_BUFFER_SIZE)
         return io.TextIOWrapper(buffered, encoding=encoding, errors=errors, newline=newline)
     except BaseException:

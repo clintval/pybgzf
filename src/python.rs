@@ -681,11 +681,13 @@ impl Reader {
         })
     }
 
-    /// Reads up to `size` bytes, fewer only at the end of the stream.
+    /// Reads up to `size` bytes, fewer only at the end of the stream or if the source has no data
+    /// yet.
     fn read<'py>(&self, py: Python<'py>, size: usize) -> PyResult<Bound<'py, PyBytes>> {
         let buf = self.read_with(py, |inner| {
             let mut buf = Vec::with_capacity(size);
-            inner.take(size as u64).read_to_end(&mut buf)?;
+            let read = inner.by_ref().take(size as u64).read_to_end(&mut buf);
+            inner.defer_blocked(read, &buf)?;
             Ok(buf)
         })?;
         Ok(PyBytes::new(py, &buf))
@@ -695,7 +697,8 @@ impl Reader {
     fn readall<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
         let buf = self.read_with(py, |inner| {
             let mut buf = Vec::new();
-            inner.read_to_end(&mut buf)?;
+            let read = inner.read_to_end(&mut buf);
+            inner.defer_blocked(read, &buf)?;
             Ok(buf)
         })?;
         Ok(PyBytes::new(py, &buf))
@@ -706,7 +709,8 @@ impl Reader {
         let limit = u64::try_from(size).unwrap_or(u64::MAX);
         let line = self.read_with(py, |inner| {
             let mut line = Vec::new();
-            inner.take(limit).read_until(b'\n', &mut line)?;
+            let read = inner.by_ref().take(limit).read_until(b'\n', &mut line);
+            inner.defer_blocked(read, &line)?;
             Ok(line)
         })?;
         Ok(PyBytes::new(py, &line))
@@ -715,6 +719,14 @@ impl Reader {
     /// Returns the virtual position of the next byte.
     fn tell(&self, py: Python<'_>) -> PyResult<u64> {
         self.inner.with(py, |inner| Ok(inner.virtual_position()))
+    }
+
+    /// Makes a source without data yet an error like any other.
+    fn fail_when_blocked(&self, py: Python<'_>) -> PyResult<()> {
+        self.inner.with(py, |inner| {
+            inner.fail_when_blocked();
+            Ok(())
+        })
     }
 
     /// Moves to a virtual position.
@@ -791,6 +803,7 @@ impl IndexedReader {
         let state = Lock::new(QueryState {
             query,
             lines: VecDeque::new(),
+            error: None,
         });
         Ok(QueryIterator {
             reader: slf.unbind(),
@@ -837,6 +850,8 @@ const QUERY_BATCH: usize = 256 * 1024;
 struct QueryState {
     query: Query,
     lines: VecDeque<String>,
+    /// What to raise once the lines read before it are returned.
+    error: Option<PyErr>,
 }
 
 /// Lines overlapping a region, read in batches with the GIL released.
@@ -856,19 +871,23 @@ impl QueryIterator {
             if let Some(line) = state.lines.pop_front() {
                 return Ok(Some(line));
             }
+            if let Some(error) = state.error.take() {
+                return Err(error);
+            }
             if state.query.done {
                 return Ok(None);
             }
             let mut batch = Vec::new();
-            reader.inner.locked(|inner| {
+            let read = reader.inner.locked(|inner| {
                 inner
                     .next_lines(&mut state.query, &mut batch, QUERY_BATCH)
                     .map_err(|error| match error {
                         Error::Io(error) => path_error(error, Some(&reader.path)),
                         Error::Invalid(message) => PyValueError::new_err(message),
                     })
-            })?;
+            });
             state.lines.extend(batch);
+            state.error = read.err();
         }
     }
 }
