@@ -102,6 +102,7 @@ pub struct BgzfReader<R: Read + Seek + Send + 'static> {
     threads: NonZero<usize>,
     progress: Arc<Mutex<Progress>>,
     missing_eof_marker: Option<bool>,
+    failed: bool,
 }
 
 fn parallel<R: Read + Send + 'static>(
@@ -163,6 +164,7 @@ impl<R: Read + Seek + Send + 'static> BgzfReader<R> {
             threads,
             progress,
             missing_eof_marker: None,
+            failed: false,
         };
         reader.start(source)?;
         Ok(reader)
@@ -198,7 +200,45 @@ impl<R: Read + Seek + Send + 'static> BgzfReader<R> {
     /// that follow to make sense, or the end of the file.
     ///
     /// Errors with [`io::ErrorKind::InvalidInput`] if the position is in no block of the file.
+    /// After an error, here or while reading, reads fail until a seek succeeds.
     pub fn seek(&mut self, position: u64) -> io::Result<()> {
+        self.failed = false;
+        let sought = self.seek_to(position);
+        self.failed = sought.is_err();
+        sought
+    }
+
+    /// Returns whether the next read continues from a virtual position.
+    fn is_at(&self, position: u64) -> bool {
+        !self.failed && self.virtual_position() == position
+    }
+
+    /// Remembers an error that leaves the reader without a place to read on from.
+    fn guard<T>(&mut self, result: io::Result<T>) -> io::Result<T> {
+        if let Err(error) = &result {
+            self.failed |= !matches!(
+                error.kind(),
+                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+            );
+        }
+        result
+    }
+
+    /// Reads a block if none is left, or finds that the stream has ended.
+    fn fill(&mut self) -> io::Result<()> {
+        let empty = match &mut self.inner {
+            Inner::Serial(reader) => reader.fill_buf()?.is_empty(),
+            Inner::Parallel(reader) => reader.fill_buf()?.is_empty(),
+            Inner::Exhausted { .. } => false,
+            Inner::Failed { .. } => return Err(failed_earlier()),
+        };
+        if empty {
+            self.exhaust()?;
+        }
+        Ok(())
+    }
+
+    fn seek_to(&mut self, position: u64) -> io::Result<()> {
         if let Inner::Exhausted { .. } = self.inner
             && let Inner::Exhausted { source, .. } =
                 std::mem::replace(&mut self.inner, Inner::Failed { position: 0 })
@@ -299,9 +339,13 @@ impl<R: Read + Seek + Send + 'static> BgzfReader<R> {
 
 impl<R: Read + Seek + Send + 'static> Read for BgzfReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.failed {
+            return Err(failed_earlier());
+        }
         if let Inner::Serial(reader) = &mut self.inner {
             let n = buf.len().min(SERIAL_READ_LIMIT);
-            let n = reader.read(&mut buf[..n])?;
+            let read = reader.read(&mut buf[..n]);
+            let n = self.guard(read)?;
             if n > 0 || buf.is_empty() {
                 return Ok(n);
             }
@@ -318,15 +362,11 @@ impl<R: Read + Seek + Send + 'static> Read for BgzfReader<R> {
 
 impl<R: Read + Seek + Send + 'static> BufRead for BgzfReader<R> {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
-        let empty = match &mut self.inner {
-            Inner::Serial(reader) => reader.fill_buf()?.is_empty(),
-            Inner::Parallel(reader) => reader.fill_buf()?.is_empty(),
-            Inner::Exhausted { .. } => false,
-            Inner::Failed { .. } => return Err(failed_earlier()),
-        };
-        if empty {
-            self.exhaust()?;
+        if self.failed {
+            return Err(failed_earlier());
         }
+        let filled = self.fill();
+        self.guard(filled)?;
         match &mut self.inner {
             Inner::Serial(reader) => reader.fill_buf(),
             Inner::Parallel(reader) => reader.fill_buf(),
@@ -545,7 +585,7 @@ impl<R: Read + Seek + Send + 'static> IndexedReader<R> {
         let mut used = 0;
         while !query.done && used < budget {
             if let Some(position) = query.position
-                && position != self.reader.virtual_position()
+                && !self.reader.is_at(position)
             {
                 self.reader.seek(position).map_err(unlike_index)?;
             }
@@ -701,6 +741,47 @@ mod tests {
         for n in [1, 3] {
             let mut reader = BgzfReader::new(Cursor::new(truncated.clone()), threads(n)).unwrap();
             assert!(reader.read_to_end(&mut Vec::new()).is_err(), "threads={n}");
+        }
+    }
+
+    #[test]
+    fn a_corrupt_block_fails_reads_until_a_seek_with_any_thread_count() {
+        let data = bed(20_000);
+        let (_dir, path, _) = written(&data, IndexFormat::Tabix);
+        let mut compressed = std::fs::read(&path).unwrap();
+        let size = |at: usize| {
+            usize::from(u16::from_le_bytes([
+                compressed[at + 16],
+                compressed[at + 17],
+            ])) + 1
+        };
+        let second = size(0);
+        let third = second + size(second);
+        for byte in &mut compressed[second + 30..second + 60] {
+            *byte ^= 0xff;
+        }
+        for n in [1, 3] {
+            let mut reader = BgzfReader::new(Cursor::new(compressed.clone()), threads(n)).unwrap();
+            let mut first = Vec::new();
+            assert!(reader.read_to_end(&mut first).is_err(), "threads={n}");
+            assert_eq!(first, data[..first.len()]);
+            for _ in 0..3 {
+                let error = reader.read(&mut [0; 10]).unwrap_err();
+                assert!(error.to_string().contains("failed earlier"), "threads={n}");
+                let error = reader.fill_buf().unwrap_err();
+                assert!(error.to_string().contains("failed earlier"), "threads={n}");
+            }
+            reader.seek((third as u64) << 16).unwrap();
+            let mut rest = Vec::new();
+            let _ = reader.read_to_end(&mut rest).unwrap();
+            assert!(data.ends_with(&rest) && !rest.is_empty(), "threads={n}");
+            assert!(reader.seek((second as u64) << 16).is_err());
+            let error = reader.fill_buf().unwrap_err();
+            assert!(error.to_string().contains("failed earlier"), "threads={n}");
+            reader.seek(0).unwrap();
+            let mut again = vec![0; first.len()];
+            reader.read_exact(&mut again).unwrap();
+            assert_eq!(again, first);
         }
     }
 

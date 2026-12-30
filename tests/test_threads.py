@@ -6,6 +6,7 @@ import functools
 import gzip
 import io
 import itertools
+import os
 import random
 import re
 import shutil
@@ -26,6 +27,7 @@ from pybgzf import IndexFormat
 from typing_extensions import override
 
 from tests.helpers import HAS_HTSLIB
+from tests.helpers import damage_block
 from tests.helpers import tabix
 from tests.indexes import read_index
 
@@ -375,14 +377,21 @@ def test_an_indexing_error_reaches_every_thread(tmp_path: Path, threads: int) ->
     path = tmp_path / "failed.bed.gz"
     written: list[list[bytes]] = [[] for _ in range(THREADS)]
     errors = [""] * THREADS
+    failed = threading.Event()
     writer = BgzfWriter(path, threads=threads, index=IndexFormat.TBI, columns=Columns.BED)
 
     def write(number: int) -> None:
         with pytest.raises(ValueError) as caught:
             for count in itertools.count():
-                start = 1 if number == 0 and count == 500 else 1_000
-                line = f"chr1\t{start}\t2000\tthread{number}-{count}\n".encode()
-                writer.write(line)
+                unsorted = number == 0 and count == 500
+                must_raise = unsorted or failed.is_set()
+                line = f"chr1\t{1 if unsorted else 1_000}\t2000\tthread{number}-{count}\n".encode()
+                try:
+                    writer.write(line)
+                finally:
+                    if unsorted:
+                        failed.set()
+                assert not must_raise, "a write after the error did not raise"
                 written[number].append(line)
         errors[number] = str(caught.value)
 
@@ -398,13 +407,18 @@ def test_an_indexing_error_reaches_every_thread(tmp_path: Path, threads: int) ->
     assert list(tmp_path.iterdir()) == [path]
 
 
+@pytest.mark.parametrize("damage", ["middle", "end"])
 @pytest.mark.parametrize("threads", [1, 3])
-def test_a_reading_error_reaches_every_thread(threads: int) -> None:
+def test_a_reading_error_reaches_every_thread(threads: int, damage: str) -> None:
     count = 40_000
     stream = io.BytesIO()
     with BgzfWriter(stream) as writer:
         writer.write(b"".join(record(number) for number in range(count)))
-    data = stream.getvalue().removesuffix(EOF_MARKER) + b"not BGZF" * 9
+    if damage == "middle":
+        data, _ = damage_block(stream.getvalue(), 3)
+        count = 3 * BLOCK_SIZE // RECORD
+    else:
+        data = stream.getvalue().removesuffix(EOF_MARKER) + b"not BGZF" * 9
     alone = BgzfReader(io.BytesIO(data), threads=threads)
     assert sum(1 for _ in range(count) if alone.readline()) == count
     expected = [raised(alone.readline) for _ in range(THREADS)]
@@ -424,6 +438,26 @@ def test_a_reading_error_reaches_every_thread(threads: int) -> None:
     shared.close()
     assert sorted(line for got in lines for line in got) == [record(n) for n in range(count)]
     assert Counter(errors) == Counter(expected)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="named pipes are not available")
+@pytest.mark.parametrize("first", [BgzfReader, BgzfWriter])
+def test_opening_a_pipe_releases_the_interpreter(
+    tmp_path: Path, first: type[BgzfReader | BgzfWriter]
+) -> None:
+    fifo = tmp_path / "fifo"
+    os.mkfifo(fifo)
+    opening = Worker(lambda: first(fifo))
+    opening.join(0.2)
+    assert opening.is_alive()
+    second = Worker(lambda: (BgzfWriter if first is BgzfReader else BgzfReader)(fifo))
+    files = [opening.finish(), second.finish()]
+    reader = next(file for file in files if isinstance(file, BgzfReader))
+    writer = next(file for file in files if isinstance(file, BgzfWriter))
+    writer.write(record(0))
+    writer.close()
+    assert reader.readall() == record(0)
+    reader.close()
 
 
 def test_a_waiting_thread_releases_the_interpreter(records_path: Path) -> None:
@@ -611,15 +645,16 @@ class Reentrant:
         return self.writer.write(data)
 
 
-def test_reentrant_calls_raise_instead_of_waiting_forever() -> None:
+@pytest.mark.parametrize("threads", [1, 3])
+def test_reentrant_calls_raise_instead_of_waiting_forever(threads: int) -> None:
     sink = Reentrant()
-    sink.writer = BgzfWriter(sink)
+    sink.writer = BgzfWriter(sink, threads=threads)
     with pytest.raises(RuntimeError, match="reentrant call"):
-        sink.writer.write(b"x" * (2 * BLOCK_SIZE))
+        sink.writer.write(b"x" * (20 * BLOCK_SIZE))
     with pytest.raises(OSError, match="failed earlier"):
         sink.writer.close()
     source = Reentrant()
-    source.reader = BgzfReader(source)
+    source.reader = BgzfReader(source, threads=threads)
     with pytest.raises(RuntimeError, match="reentrant call"):
         source.reader.read(10)
     source.reader.close()
