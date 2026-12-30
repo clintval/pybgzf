@@ -45,7 +45,21 @@ jobs:
           args: --release --locked --out dist
           sccache: "false"
 
-      - name: Upload the wheel
+      - name: Install free-threaded Python 3.14
+        if: runner.os != 'Linux'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14t"
+
+      - name: Build the free-threaded wheel
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          target: ${{ matrix.platform.target }}
+          manylinux: ${{ matrix.platform.manylinux }}
+          args: --release --locked --out dist --interpreter python3.14t
+          sccache: "false"
+
+      - name: Upload the wheels
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pybgzf-wheel-${{ matrix.platform.name }}
@@ -53,14 +67,17 @@ jobs:
           if-no-files-found: error
 
   verify-wheels:
-    name: verify-wheels (${{ matrix.platform.name }}, ${{ matrix.python-version }})
+    name: verify-wheels (${{ matrix.platform.name }}, ${{ matrix.python.version }})
     needs: build-wheels
     runs-on: ${{ matrix.platform.runner }}
     permissions: {}
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.14"]
+        python:
+          - { version: "3.11", abi: abi3 }
+          - { version: "3.14", abi: abi3 }
+          - { version: "3.14t", abi: cp314t }
         platform:
           - { name: manylinux-x86_64, runner: ubuntu-latest, alpine: false }
           - { name: manylinux-aarch64, runner: ubuntu-24.04-arm, alpine: false }
@@ -70,7 +87,7 @@ jobs:
           - { name: macos-arm64, runner: macos-15, alpine: false }
           - { name: windows-x86_64, runner: windows-latest, alpine: false }
     steps:
-      - name: Download the wheel
+      - name: Download the wheels
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: pybgzf-wheel-${{ matrix.platform.name }}
@@ -82,8 +99,13 @@ jobs:
           cat > smoke.py <<'PY'
           import gzip
           import io
+          import sys
+          import sysconfig
 
           import pybgzf
+
+          if sysconfig.get_config_var("Py_GIL_DISABLED"):
+              assert not sys._is_gil_enabled()
 
           stream = io.BytesIO()
           with pybgzf.BgzfWriter(
@@ -111,16 +133,22 @@ jobs:
         if: ${{ !matrix.platform.alpine }}
         shell: bash
         env:
-          PYTHON_VERSION: ${{ matrix.python-version }}
+          PYTHON_VERSION: ${{ matrix.python.version }}
+          ABI: ${{ matrix.python.abi }}
         run: |
           uv venv --python "$PYTHON_VERSION" .venv
-          uv pip install --python .venv dist/*.whl
+          uv pip install --python .venv dist/*-"$ABI"-*.whl
           uv run --no-project --python .venv python -P smoke.py
 
       - name: Install the wheel and run the smoke test on Alpine
         if: ${{ matrix.platform.alpine }}
         env:
-          PYTHON_VERSION: ${{ matrix.python-version }}
+          PYTHON_VERSION: ${{ matrix.python.version }}
+          ABI: ${{ matrix.python.abi }}
         run: |
-          docker run --rm --volume "$PWD:/work" --workdir /work "python:${PYTHON_VERSION}-alpine" \
-            sh -c 'pip install --root-user-action=ignore dist/*.whl && python -P smoke.py'
+          docker run --rm --volume "$PWD:/work" --workdir /work --env PYTHON_VERSION --env ABI \
+            "ghcr.io/astral-sh/uv:${UV_VERSION}-alpine" sh -euc '
+              uv venv --python "$PYTHON_VERSION" .venv
+              uv pip install --python .venv dist/*-"$ABI"-*.whl
+              uv run --no-project --python .venv python -P smoke.py
+            '

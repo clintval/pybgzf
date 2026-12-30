@@ -141,6 +141,8 @@ def reader(
     """Open a BGZF file for reading text.
 
     The encoding defaults to UTF-8, and `errors` and `newline` work as in `io.TextIOWrapper`.
+    As with any `io.TextIOWrapper`, threads must not share the file, since they may lose or repeat
+    lines; share a `BgzfReader` instead.
     """
     encoding = codecs.lookup("utf-8" if encoding is None else encoding).name
     raw = BgzfReader(src, threads=threads)
