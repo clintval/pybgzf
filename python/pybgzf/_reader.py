@@ -38,6 +38,9 @@ class BgzfReader(io.RawIOBase):
     offsets cannot be added to or subtracted from like byte offsets.
     Data that ends without the BGZF end-of-file marker is read, with a `TruncatedWarning`.
     After an error, such as a corrupt block, further reads raise until `seek()` succeeds.
+    When a non-blocking source has no data yet, a read returns what it already has, and raises
+    `BlockingIOError` if that is nothing. Reading can go on from there without a `seek()` only with
+    one thread, and only if the source stopped between blocks.
     Threads sharing a reader take turns, as with the standard library's buffered files.
 
     Args:

@@ -681,11 +681,13 @@ impl Reader {
         })
     }
 
-    /// Reads up to `size` bytes, fewer only at the end of the stream.
+    /// Reads up to `size` bytes, fewer only at the end of the stream or if the source has no data
+    /// yet.
     fn read<'py>(&self, py: Python<'py>, size: usize) -> PyResult<Bound<'py, PyBytes>> {
         let buf = self.read_with(py, |inner| {
             let mut buf = Vec::with_capacity(size);
-            inner.take(size as u64).read_to_end(&mut buf)?;
+            let read = inner.by_ref().take(size as u64).read_to_end(&mut buf);
+            inner.defer_blocked(read, &buf)?;
             Ok(buf)
         })?;
         Ok(PyBytes::new(py, &buf))
@@ -695,7 +697,8 @@ impl Reader {
     fn readall<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
         let buf = self.read_with(py, |inner| {
             let mut buf = Vec::new();
-            inner.read_to_end(&mut buf)?;
+            let read = inner.read_to_end(&mut buf);
+            inner.defer_blocked(read, &buf)?;
             Ok(buf)
         })?;
         Ok(PyBytes::new(py, &buf))
@@ -706,7 +709,8 @@ impl Reader {
         let limit = u64::try_from(size).unwrap_or(u64::MAX);
         let line = self.read_with(py, |inner| {
             let mut line = Vec::new();
-            inner.take(limit).read_until(b'\n', &mut line)?;
+            let read = inner.by_ref().take(limit).read_until(b'\n', &mut line);
+            inner.defer_blocked(read, &line)?;
             Ok(line)
         })?;
         Ok(PyBytes::new(py, &line))
