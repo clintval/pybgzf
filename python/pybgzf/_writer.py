@@ -297,6 +297,7 @@ def writer(
     `io.TextIOWrapper`.
     Every other argument is passed to `BgzfWriter`.
     With an index, text is passed on at every write, so a line that cannot be indexed raises there.
+    As with any `io.TextIOWrapper`, threads must not share the file; share a `BgzfWriter` instead.
     """
     encoding = codecs.lookup("utf-8" if encoding is None else encoding).name
     raw = BgzfWriter(

@@ -5,7 +5,9 @@ import faulthandler
 import functools
 import gzip
 import io
+import itertools
 import random
+import re
 import shutil
 import threading
 from collections import Counter
@@ -13,7 +15,9 @@ from collections.abc import Callable
 from collections.abc import Iterator
 from pathlib import Path
 
+import pybgzf
 import pytest
+from pybgzf import INFER
 from pybgzf import BgzfReader
 from pybgzf import BgzfWriter
 from pybgzf import Columns
@@ -294,6 +298,132 @@ def test_threads_share_one_indexed_reader(features: Features) -> None:
                 assert reader.columns == Columns.BED
 
         concurrently(query)
+
+
+def raised(call: Callable[[], object]) -> str:
+    """The type and message of the error that `call` raises."""
+    with pytest.raises((OSError, ValueError)) as caught:
+        call()
+    return f"{type(caught.value).__name__}: {caught.value}"
+
+
+def use_own_files(directory: Path, number: int) -> list[object]:
+    """Write, read, and query files no other thread uses, and return every result and error."""
+    rng = random.Random(number)
+    directory.mkdir(parents=True)
+    path = directory / "own.gz"
+    index = [IndexFormat.TBI, IndexFormat.CSI][number % 2]
+    threads = 1 + number % 3
+    lines = [
+        feature(name, start, f"own{start}", rng, 300).decode()
+        for name in REFERENCES
+        for start in range(0, 2_000_000, 1_000)
+    ]
+    with pybgzf.writer(path, threads=threads, index=index, columns=INFER) as text:
+        text.writelines(lines)
+    results: list[object] = [path.read_bytes(), Path(f"{path}.{index.name.lower()}").read_bytes()]
+    with pybgzf.reader(path, threads=threads) as text:
+        assert list(text) == lines
+    with IndexedReader(path, threads=threads) as indexed:
+        results += [indexed.columns, indexed.refnames]
+        for _ in range(20):
+            start = rng.randint(0, 2_000_000)
+            results.append(list(indexed.query(rng.choice(REFERENCES), start, start + 5_000)))
+    reader = BgzfReader(path, threads=threads)
+    results.append(raised(lambda: reader.seek(1 << 16)).replace(str(path), "own.gz"))
+    reader.close()
+    results.append(raised(lambda: reader.read(1)))
+    results.append(raised(lambda: BgzfReader(io.BytesIO(b"not BGZF" * 9), threads=threads).read()))
+    writer = BgzfWriter(path, threads=threads, index=index, columns=Columns.BED)
+    writer.write(f"chr1\t{number + 5}\t90\n".encode())
+    results += [raised(lambda: writer.write(b"chr1\t1\t2\n")) for _ in range(2)]
+    writer.close()
+    results += [
+        raised(lambda: writer.write(b"")),
+        path.read_bytes(),
+        len(list(directory.iterdir())),
+    ]
+    return results
+
+
+def test_threads_with_their_own_files_match_one_thread(tmp_path: Path) -> None:
+    expected = [use_own_files(tmp_path / f"alone{number}", number) for number in range(THREADS)]
+    results: list[list[object]] = [[] for _ in range(THREADS)]
+
+    def use(number: int) -> None:
+        results[number] = use_own_files(tmp_path / f"together{number}", number)
+
+    concurrently(use)
+    assert results == expected
+
+
+def test_threads_see_the_same_inferred_columns(tmp_path: Path) -> None:
+    for _ in range(50):
+        with BgzfWriter(
+            io.BytesIO(), index=IndexFormat.TBI, index_path=tmp_path / "index", columns=INFER
+        ) as writer:
+
+            def write(number: int, writer: BgzfWriter = writer) -> None:
+                writer.write(f"chr1\t5\t{number + 6}\n".encode())
+                assert writer.columns == Columns.BED
+
+            concurrently(write)
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+def test_an_indexing_error_reaches_every_thread(tmp_path: Path, threads: int) -> None:
+    path = tmp_path / "failed.bed.gz"
+    written: list[list[bytes]] = [[] for _ in range(THREADS)]
+    errors = [""] * THREADS
+    writer = BgzfWriter(path, threads=threads, index=IndexFormat.TBI, columns=Columns.BED)
+
+    def write(number: int) -> None:
+        with pytest.raises(ValueError) as caught:
+            for count in itertools.count():
+                start = 1 if number == 0 and count == 500 else 1_000
+                line = f"chr1\t{start}\t2000\tthread{number}-{count}\n".encode()
+                writer.write(line)
+                written[number].append(line)
+        errors[number] = str(caught.value)
+
+    concurrently(write)
+    writer.close()
+    before = [line for lines in written for line in lines]
+    assert re.match(rf"line {len(before) + 1}: records are not sorted", errors[0])
+    assert errors[1:] == [f"indexing failed earlier: {errors[0]}"] * (THREADS - 1)
+    compressed = path.read_bytes()
+    assert not compressed.endswith(EOF_MARKER)
+    lines = gzip.decompress(compressed).splitlines(keepends=True)
+    assert Counter(lines[: len(before)]) == Counter(before)
+    assert list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.parametrize("threads", [1, 3])
+def test_a_reading_error_reaches_every_thread(threads: int) -> None:
+    count = 40_000
+    stream = io.BytesIO()
+    with BgzfWriter(stream) as writer:
+        writer.write(b"".join(record(number) for number in range(count)))
+    data = stream.getvalue().removesuffix(EOF_MARKER) + b"not BGZF" * 9
+    alone = BgzfReader(io.BytesIO(data), threads=threads)
+    assert sum(1 for _ in range(count) if alone.readline()) == count
+    expected = [raised(alone.readline) for _ in range(THREADS)]
+    alone.close()
+    lines: list[list[bytes]] = [[] for _ in range(THREADS)]
+    errors = [""] * THREADS
+    shared = BgzfReader(io.BytesIO(data), threads=threads)
+
+    def read(number: int) -> None:
+        def read_all() -> None:
+            while line := shared.readline():
+                lines[number].append(line)
+
+        errors[number] = raised(read_all)
+
+    concurrently(read)
+    shared.close()
+    assert sorted(line for got in lines for line in got) == [record(n) for n in range(count)]
+    assert Counter(errors) == Counter(expected)
 
 
 def test_a_waiting_thread_releases_the_interpreter(records_path: Path) -> None:
