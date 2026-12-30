@@ -721,6 +721,14 @@ impl Reader {
         self.inner.with(py, |inner| Ok(inner.virtual_position()))
     }
 
+    /// Makes a source without data yet an error like any other.
+    fn fail_when_blocked(&self, py: Python<'_>) -> PyResult<()> {
+        self.inner.with(py, |inner| {
+            inner.fail_when_blocked();
+            Ok(())
+        })
+    }
+
     /// Moves to a virtual position.
     fn seek(&self, py: Python<'_>, position: u64) -> PyResult<u64> {
         let path = self.path.as_deref();
@@ -795,6 +803,7 @@ impl IndexedReader {
         let state = Lock::new(QueryState {
             query,
             lines: VecDeque::new(),
+            error: None,
         });
         Ok(QueryIterator {
             reader: slf.unbind(),
@@ -841,6 +850,8 @@ const QUERY_BATCH: usize = 256 * 1024;
 struct QueryState {
     query: Query,
     lines: VecDeque<String>,
+    /// What to raise once the lines read before it are returned.
+    error: Option<PyErr>,
 }
 
 /// Lines overlapping a region, read in batches with the GIL released.
@@ -860,19 +871,23 @@ impl QueryIterator {
             if let Some(line) = state.lines.pop_front() {
                 return Ok(Some(line));
             }
+            if let Some(error) = state.error.take() {
+                return Err(error);
+            }
             if state.query.done {
                 return Ok(None);
             }
             let mut batch = Vec::new();
-            reader.inner.locked(|inner| {
+            let read = reader.inner.locked(|inner| {
                 inner
                     .next_lines(&mut state.query, &mut batch, QUERY_BATCH)
                     .map_err(|error| match error {
                         Error::Io(error) => path_error(error, Some(&reader.path)),
                         Error::Invalid(message) => PyValueError::new_err(message),
                     })
-            })?;
+            });
             state.lines.extend(batch);
+            state.error = read.err();
         }
     }
 }

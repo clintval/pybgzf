@@ -380,6 +380,64 @@ def test_reads_after_an_error_raise_until_a_seek(data_dir: Path, threads: int) -
 
 
 @pytest.mark.parametrize("threads", [1, 4])
+@pytest.mark.parametrize("between_blocks", [True, False])
+def test_text_from_a_source_without_data_yet_raises_for_good(
+    data_dir: Path, threads: int, between_blocks: bool
+) -> None:
+    compressed = bed_path(data_dir, IndexFormat.TBI).read_bytes()
+    text = gzip.decompress(compressed).decode()
+    number = 9 if between_blocks else 10
+    with pybgzf.reader(Interrupted(compressed, number, None), threads=threads) as handle:
+        with pytest.raises(BlockingIOError):
+            handle.read()
+    reads: list[Callable[[io.TextIOWrapper], str]] = [
+        lambda handle: handle.read(1000),
+        io.TextIOWrapper.readline,
+    ]
+    for read in reads:
+        with pybgzf.reader(Interrupted(compressed, number, None), threads=threads) as handle:
+            good = ""
+            with pytest.raises(BlockingIOError):
+                while data := read(handle):
+                    good += data
+            assert text.startswith(good)
+            for _ in range(2):
+                with pytest.raises(OSError, match="failed earlier"):
+                    handle.read()
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+def test_a_seek_forgets_that_the_source_had_no_data_yet(data_dir: Path, threads: int) -> None:
+    compressed = bed_path(data_dir, IndexFormat.TBI).read_bytes()
+    text = gzip.decompress(compressed)
+    with BgzfReader(Interrupted(compressed, 9, None), threads=threads) as reader:
+        good = reader.readall()
+        assert 0 < len(good) < len(text)
+        reader.seek(0)
+        assert reader.readall() == text
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+def test_an_error_after_the_end_keeps_the_last_line(threads: int) -> None:
+    class Failing(io.BytesIO):
+        ended: bool = False
+
+        @override
+        def read(self, size: int | None = -1, /) -> bytes:
+            if self.ended:
+                raise PermissionError("the source failed")
+            data = super().read(size)
+            self.ended = not data
+            return data
+
+    stream = io.BytesIO()
+    with BgzfWriter(stream) as writer:
+        writer.write(b"first\nlast")
+    with BgzfReader(Failing(stream.getvalue()), threads=threads) as reader:
+        assert [reader.readline(), reader.readline()] == [b"first\n", b"last"]
+
+
+@pytest.mark.parametrize("threads", [1, 4])
 def test_reads_after_seeking_to_a_corrupt_block_raise(data_dir: Path, threads: int) -> None:
     compressed = bed_path(data_dir, IndexFormat.TBI).read_bytes()
     _, damaged = damage_block(compressed, 1)
@@ -516,6 +574,30 @@ def test_queries_elsewhere_work_after_one_meets_the_end_of_a_truncated_file(
             with pytest.raises(OSError):
                 list(reader.query("chr2", 0, 10**9))
             assert list(reader.query("chr1", 0, 10**9)) == overlapping(lines, "chr1", 0, 10**9)
+
+
+@pytest.mark.filterwarnings("ignore::pybgzf.TruncatedWarning")
+@pytest.mark.parametrize("threads", [1, 4])
+def test_a_query_goes_on_once_its_file_is_complete(
+    tmp_path: Path, data_dir: Path, lines: list[str], threads: int
+) -> None:
+    path = tmp_path / "growing.bed.gz"
+    intact = bed_path(data_dir, IndexFormat.TBI)
+    compressed = intact.read_bytes()
+    cut = block_starts(compressed)[2] + 100
+    path.write_bytes(compressed[:cut])
+    shutil.copyfile(f"{intact}.tbi", f"{path}.tbi")
+    with IndexedReader(path, threads=threads) as reader:
+        query = reader.query("chr1", 0, 10**9)
+        found: list[str] = []
+        with pytest.raises(OSError):
+            found.extend(iter(lambda: next(query), None))
+        with pytest.raises(OSError):
+            next(query)
+        with path.open("ab") as handle:
+            handle.write(compressed[cut:])
+        found = [*found, *query]
+        assert found == overlapping(lines, "chr1", 0, 10**9)
 
 
 @pytest.mark.parametrize("threads", [1, 4])

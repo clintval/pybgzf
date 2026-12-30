@@ -116,17 +116,17 @@ pub struct BgzfReader<R: Read + Seek + Send + 'static> {
     threads: NonZero<usize>,
     missing_eof_marker: Option<bool>,
     failed: bool,
+    resumes: bool,
     deferred: Option<io::Error>,
 }
 
-fn parallel<R: Read + Send + 'static>(
-    threads: NonZero<usize>,
-    source: R,
-) -> io::Result<MultithreadedReader<R>> {
-    panic::catch_unwind(AssertUnwindSafe(|| {
-        MultithreadedReader::with_worker_count(threads, source)
-    }))
-    .map_err(|_| io::Error::other("could not start the decompression threads"))
+/// Calls `f`, which panics if noodles cannot start its threads.
+fn starting<T>(f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    panic::catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| {
+        Err(io::Error::other(
+            "could not start the decompression threads",
+        ))
+    })
 }
 
 fn failed_earlier() -> io::Error {
@@ -174,6 +174,7 @@ impl<R: Read + Seek + Send + 'static> BgzfReader<R> {
             threads,
             missing_eof_marker: None,
             failed: false,
+            resumes: true,
             deferred: None,
         };
         reader.start()?;
@@ -185,7 +186,9 @@ impl<R: Read + Seek + Send + 'static> BgzfReader<R> {
         self.inner = if self.threads.get() == 1 {
             Inner::Serial(SerialReader::new(source))
         } else {
-            Inner::Parallel(parallel(self.threads, source)?)
+            Inner::Parallel(starting(|| {
+                Ok(MultithreadedReader::with_worker_count(self.threads, source))
+            })?)
         };
         Ok(())
     }
@@ -213,6 +216,9 @@ impl<R: Read + Seek + Send + 'static> BgzfReader<R> {
     /// Errors with [`io::ErrorKind::InvalidInput`] if the position is in no block of the file.
     /// After an error, here or while reading, reads fail until a seek succeeds.
     pub fn seek(&mut self, position: u64) -> io::Result<()> {
+        if self.failed {
+            self.inner = Inner::Stopped { position: 0 };
+        }
         self.failed = false;
         self.deferred = None;
         let sought = self.seek_to(position);
@@ -229,7 +235,8 @@ impl<R: Read + Seek + Send + 'static> BgzfReader<R> {
     /// but one from a source without data yet that no part of a block was read from.
     fn guard<T>(&mut self, result: io::Result<T>) -> io::Result<T> {
         if let Err(error) = &result {
-            self.failed = error.kind() != io::ErrorKind::WouldBlock
+            self.failed = !self.resumes
+                || error.kind() != io::ErrorKind::WouldBlock
                 || !matches!(self.inner, Inner::Serial(_))
                 || self.source.lock().offset != self.compressed_position();
         }
@@ -245,10 +252,18 @@ impl<R: Read + Seek + Send + 'static> BgzfReader<R> {
         }
     }
 
+    /// Makes a source without data yet an error like any other, for callers that lose what they
+    /// have read when a read raises.
+    pub fn fail_when_blocked(&mut self) {
+        self.resumes = false;
+    }
+
     /// Leaves the error of a source without data yet to the next read when this one `got` bytes.
     pub fn defer_blocked(&mut self, read: io::Result<usize>, got: &[u8]) -> io::Result<()> {
         match read {
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock && !got.is_empty() => {
+            Err(error)
+                if self.resumes && error.kind() == io::ErrorKind::WouldBlock && !got.is_empty() =>
+            {
                 self.deferred = Some(error);
                 Ok(())
             }
@@ -256,17 +271,17 @@ impl<R: Read + Seek + Send + 'static> BgzfReader<R> {
         }
     }
 
-    /// Reads a block if none is left, or finds that the stream has ended.
-    fn fill(&mut self) -> io::Result<()> {
-        let empty = match &mut self.inner {
+    /// Reads a block if none is left, and returns whether the stream has ended.
+    fn fill(&mut self) -> io::Result<bool> {
+        let ended = match &mut self.inner {
             Inner::Serial(reader) => reader.fill_buf()?.is_empty(),
-            Inner::Parallel(reader) => reader.fill_buf()?.is_empty(),
-            Inner::Stopped { .. } => false,
+            Inner::Parallel(reader) => starting(|| Ok(reader.fill_buf()?.is_empty()))?,
+            Inner::Stopped { .. } => return Ok(true),
         };
-        if empty {
+        if ended {
             self.exhaust()?;
         }
-        Ok(())
+        Ok(ended)
     }
 
     fn seek_to(&mut self, position: u64) -> io::Result<()> {
@@ -277,7 +292,9 @@ impl<R: Read + Seek + Send + 'static> BgzfReader<R> {
         let (block, offset) = target.into();
         let sought = match &mut self.inner {
             Inner::Serial(reader) => reader.seek(target).map(drop),
-            Inner::Parallel(reader) => reader.seek_to_virtual_position(target).map(drop),
+            Inner::Parallel(reader) => {
+                starting(|| reader.seek_to_virtual_position(target).map(drop))
+            }
             Inner::Stopped { .. } => return Err(failed_earlier()),
         };
         // Some systems refuse to seek a file past their largest offset rather than past its end.
@@ -381,7 +398,9 @@ impl<R: Read + Seek + Send + 'static> BufRead for BgzfReader<R> {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
         self.check()?;
         let filled = self.fill();
-        self.guard(filled)?;
+        if self.guard(filled)? {
+            return Ok(&[]);
+        }
         match &mut self.inner {
             Inner::Serial(reader) => reader.fill_buf(),
             Inner::Parallel(reader) => reader.fill_buf(),
