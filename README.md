@@ -3,7 +3,7 @@
 ---
 
 [![Build Status](https://github.com/clintval/pybgzf/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/clintval/pybgzf/actions/workflows/tests.yml?query=branch%3Amain)
-[![Python Versions](https://img.shields.io/badge/python-3.11_|_3.12_|_3.13_|_3.14_|_3.14t-blue)](https://github.com/clintval/pybgzf)
+[![Python Versions](https://img.shields.io/badge/python-3.11_|_3.12_|_3.13_|_3.14_|_3.14t_|_3.15_|_3.15t-blue)](https://github.com/clintval/pybgzf)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://github.com/clintval/pybgzf/blob/main/LICENSE)
 [![Language](https://img.shields.io/badge/language-rust-dea588.svg)](https://www.rust-lang.org/)
 
