@@ -216,13 +216,17 @@ impl<R: Read + Seek + Send + 'static> BgzfReader<R> {
     /// Errors with [`io::ErrorKind::InvalidInput`] if the position is in no block of the file.
     /// After an error, here or while reading, reads fail until a seek succeeds.
     pub fn seek(&mut self, position: u64) -> io::Result<()> {
+        let before = self.virtual_position();
         if self.failed {
-            self.inner = Inner::Stopped { position: 0 };
+            self.inner = Inner::Stopped { position: before };
         }
         self.failed = false;
         self.deferred = None;
         let sought = self.seek_to(position);
         self.failed = sought.is_err();
+        if self.failed {
+            self.inner = Inner::Stopped { position: before };
+        }
         sought
     }
 
@@ -252,8 +256,7 @@ impl<R: Read + Seek + Send + 'static> BgzfReader<R> {
         }
     }
 
-    /// Makes a source without data yet an error like any other, for callers that lose what they
-    /// have read when a read raises.
+    /// Makes a source without data yet an error like any other, for callers that cannot read on.
     pub fn fail_when_blocked(&mut self) {
         self.resumes = false;
     }

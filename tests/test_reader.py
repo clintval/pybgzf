@@ -418,6 +418,46 @@ def test_a_seek_forgets_that_the_source_had_no_data_yet(data_dir: Path, threads:
 
 
 @pytest.mark.parametrize("threads", [1, 4])
+@pytest.mark.parametrize("read_fails", [True, False])
+def test_a_failed_seek_keeps_the_position(data_dir: Path, threads: int, read_fails: bool) -> None:
+    class Unreliable(io.BytesIO):
+        down: bool = False
+
+        @override
+        def read(self, size: int | None = -1, /) -> bytes:
+            if self.down:
+                raise ConnectionResetError("the source is down")
+            return super().read(size)
+
+        @override
+        def seek(self, offset: int, whence: int = 0, /) -> int:
+            if self.down:
+                raise ConnectionResetError("the source is down")
+            return super().seek(offset, whence)
+
+    compressed = bed_path(data_dir, IndexFormat.TBI).read_bytes()
+    text = gzip.decompress(compressed)
+    source = Unreliable(compressed)
+    with BgzfReader(source, threads=threads) as reader:
+        start = len(reader.read(100_000))
+        source.down = True
+        if read_fails:
+            with pytest.raises(ConnectionResetError):
+                reader.readall()
+        position = reader.tell()
+        assert position > 0
+        for _ in range(2):
+            with pytest.raises(ConnectionResetError):
+                reader.seek(position)
+            assert reader.tell() == position
+        source.down = False
+        reader.seek(position)
+        rest = reader.readall()
+        assert text.endswith(rest)
+        assert read_fails or len(rest) == len(text) - start
+
+
+@pytest.mark.parametrize("threads", [1, 4])
 def test_an_error_after_the_end_keeps_the_last_line(threads: int) -> None:
     class Failing(io.BytesIO):
         ended: bool = False

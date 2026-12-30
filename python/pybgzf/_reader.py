@@ -37,11 +37,13 @@ class BgzfReader(io.RawIOBase):
     `tell()` returns one and `seek()` accepts one, but `seekable()` is False because virtual
     offsets cannot be added to or subtracted from like byte offsets.
     Data that ends without the BGZF end-of-file marker is read, with a `TruncatedWarning`.
-    After an error, such as a corrupt block, further reads raise until `seek()` succeeds.
+    After an error, such as a corrupt block, further reads raise until `seek()` succeeds. To lose
+    nothing, seek to a position from before the read that raised.
     When a non-blocking source has no data yet, a read raises `BlockingIOError`, after one that
-    returns what was already read, if anything. Reading can go on from there without a `seek()`
-    only with one thread, and only if the source stopped between blocks. An `io.BufferedReader`
-    around this reader would lose data by reading on.
+    returns what was already read, if anything; only `b""` means the end. Reading can go on from
+    there without a `seek()` only with one thread, and only if the source stopped between blocks.
+    Do not read on with `readlines()`, or through an `io.BufferedReader` or `io.TextIOWrapper`,
+    which drop what they hold when a read raises.
     Threads sharing a reader take turns, as with the standard library's buffered files.
 
     Args:
