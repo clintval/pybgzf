@@ -7,7 +7,7 @@ use std::num::NonZero;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread;
 
 use pyo3::buffer::PyBuffer;
@@ -167,6 +167,8 @@ fn this_thread() -> usize {
 struct Lock<T> {
     mutex: Mutex<T>,
     owner: AtomicUsize,
+    /// The thread reading from the Python source of what is locked, which may not be the owner.
+    source: Arc<AtomicUsize>,
 }
 
 struct Guard<'a, T> {
@@ -196,9 +198,14 @@ impl<T> Drop for Guard<'_, T> {
 
 impl<T: Send> Lock<T> {
     fn new(value: T) -> Self {
+        Self::with_source(value, Arc::default())
+    }
+
+    fn with_source(value: T, source: Arc<AtomicUsize>) -> Self {
         Self {
             mutex: Mutex::new(value),
             owner: AtomicUsize::new(0),
+            source,
         }
     }
 
@@ -211,6 +218,9 @@ impl<T: Send> Lock<T> {
     }
 
     fn try_lock(&self) -> Option<Guard<'_, T>> {
+        if self.source.load(Ordering::Relaxed) == this_thread() {
+            return None;
+        }
         let inner = match self.mutex.try_lock() {
             Ok(inner) => inner,
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
@@ -222,7 +232,10 @@ impl<T: Send> Lock<T> {
     /// Waits for the lock; called without the GIL.
     fn lock(&self) -> PyResult<Guard<'_, T>> {
         let thread = this_thread();
-        if self.owner.load(Ordering::Relaxed) == thread {
+        if [&self.owner, &*self.source]
+            .iter()
+            .any(|holder| holder.load(Ordering::Relaxed) == thread)
+        {
             return Err(PyRuntimeError::new_err("reentrant call"));
         }
         let inner = self.mutex.lock().unwrap_or_else(PoisonError::into_inner);
@@ -286,6 +299,7 @@ impl Writer {
     #[pyo3(signature = (dest, *, level, threads, index, index_path, columns, infer, infer_bed, csi_min_shift, csi_depth))]
     #[allow(clippy::too_many_arguments)]
     fn new(
+        py: Python<'_>,
         dest: &Bound<'_, PyAny>,
         level: i64,
         threads: i64,
@@ -317,12 +331,16 @@ impl Writer {
         check_options(level, threads, options.as_ref()).map_err(to_python)?;
         let sink = if dest.is_instance_of::<PyString>() {
             let path: PathBuf = dest.extract()?;
-            let file = File::create(path).map_err(|e| to_python(Error::Io(e)))?;
+            let file = py
+                .detach(|| File::create(path))
+                .map_err(|e| to_python(Error::Io(e)))?;
             Sink::File(BufWriter::with_capacity(FILE_BUFFER, file))
         } else {
             Sink::Python(dest.clone().unbind())
         };
-        let inner = CoreWriter::new(sink, level, threads, options).map_err(to_python)?;
+        let inner = py
+            .detach(|| CoreWriter::new(sink, level, threads, options))
+            .map_err(to_python)?;
         Ok(Self {
             inner: Lock::new(inner),
             closed: AtomicBool::new(false),
@@ -421,14 +439,27 @@ fn validate_columns(columns: ColumnsTuple) -> PyResult<()> {
 
 enum Source {
     File(BufReader<File>),
-    Python { object: Py<PyAny>, seekable: bool },
+    Python {
+        object: Py<PyAny>,
+        thread: Arc<AtomicUsize>,
+    },
+}
+
+impl Source {
+    /// Calls `f` attached to the interpreter, noting which thread is reading from the source.
+    fn call<R>(thread: &AtomicUsize, f: impl FnOnce(Python<'_>) -> R) -> R {
+        thread.store(this_thread(), Ordering::Relaxed);
+        let result = Python::attach(f);
+        thread.store(0, Ordering::Relaxed);
+        result
+    }
 }
 
 impl Read for Source {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
             Source::File(file) => file.read(buf),
-            Source::Python { object, .. } => Python::attach(|py| {
+            Source::Python { object, thread } => Self::call(thread, |py| {
                 let data = object
                     .bind(py)
                     .call_method1("read", (buf.len(),))
@@ -461,13 +492,7 @@ impl Seek for Source {
     fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
         match self {
             Source::File(file) => file.seek(position),
-            Source::Python {
-                seekable: false, ..
-            } => Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "the source is not seekable",
-            )),
-            Source::Python { object, .. } => Python::attach(|py| {
+            Source::Python { object, thread } => Self::call(thread, |py| {
                 let (offset, whence) = match position {
                     SeekFrom::Start(offset) => (offset as i64, 0),
                     SeekFrom::Current(offset) => (offset, 1),
@@ -532,9 +557,9 @@ struct Open<T: Send + 'static> {
 }
 
 impl<T: Send + 'static> Open<T> {
-    fn new(inner: T, background: bool) -> Self {
+    fn new(inner: T, background: bool, source: Arc<AtomicUsize>) -> Self {
         Self {
-            inner: Lock::new(Some(inner)),
+            inner: Lock::with_source(Some(inner), source),
             background,
             closed: AtomicBool::new(false),
         }
@@ -598,6 +623,7 @@ impl<T: Send + 'static> Drop for Open<T> {
 struct Reader {
     inner: Open<BgzfReader<Source>>,
     path: Option<PathBuf>,
+    seekable: bool,
 }
 
 impl Reader {
@@ -625,25 +651,34 @@ impl Reader {
     #[pyo3(signature = (src, *, threads))]
     fn new(py: Python<'_>, src: &Bound<'_, PyAny>, threads: i64) -> PyResult<Self> {
         let threads = self::threads(threads)?;
-        let (source, path, may_block) = if src.is_instance_of::<PyString>() {
+        let thread = Arc::default();
+        let (source, path, may_block, seekable) = if src.is_instance_of::<PyString>() {
             let path: PathBuf = src.extract()?;
-            let file = File::open(&path).map_err(|e| path_error(e, Some(&path)))?;
-            let regular = file
-                .metadata()
-                .map_err(|e| path_error(e, Some(&path)))?
-                .is_file();
+            let (file, regular, seekable) = py
+                .detach(|| {
+                    let mut file = File::open(&path)?;
+                    let regular = file.metadata()?.is_file();
+                    let seekable = file.stream_position().is_ok();
+                    Ok((file, regular, seekable))
+                })
+                .map_err(|e| path_error(e, Some(&path)))?;
             let file = BufReader::with_capacity(FILE_BUFFER, file);
-            (Source::File(file), Some(path), !regular)
+            (Source::File(file), Some(path), !regular, seekable)
         } else {
             let seekable = src.hasattr("seekable")? && src.call_method0("seekable")?.is_truthy()?;
             let object = src.clone().unbind();
-            (Source::Python { object, seekable }, None, true)
+            let thread = Arc::clone(&thread);
+            (Source::Python { object, thread }, None, true, seekable)
         };
         let inner = py
             .detach(|| BgzfReader::new(source, threads))
             .map_err(|e| path_error(e, path.as_deref()))?;
-        let inner = Open::new(inner, may_block && threads.get() > 1);
-        Ok(Self { inner, path })
+        let inner = Open::new(inner, may_block && threads.get() > 1, thread);
+        Ok(Self {
+            inner,
+            path,
+            seekable,
+        })
     }
 
     /// Reads up to `size` bytes, fewer only at the end of the stream.
@@ -686,6 +721,11 @@ impl Reader {
     fn seek(&self, py: Python<'_>, position: u64) -> PyResult<u64> {
         let path = self.path.as_deref();
         self.inner.detached(py, |inner| {
+            if !self.seekable {
+                let kind = io::ErrorKind::Unsupported;
+                let error = io::Error::new(kind, "the source is not seekable");
+                return Err(path_error(error, path));
+            }
             inner.seek(position).map_err(|error| match error.kind() {
                 io::ErrorKind::InvalidInput => PyValueError::new_err(error.to_string()),
                 _ => path_error(error, path),
@@ -737,7 +777,7 @@ impl IndexedReader {
         {
             warn_truncated(py, Some(&path))?;
         }
-        let inner = Open::new(inner, false);
+        let inner = Open::new(inner, false, Arc::default());
         Ok(Self { inner, path })
     }
 

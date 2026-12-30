@@ -6,6 +6,7 @@ import shutil
 import struct
 import threading
 import warnings
+from collections.abc import Callable
 from pathlib import Path
 from typing import cast
 
@@ -19,6 +20,7 @@ from pybgzf import IndexFormat
 from pybgzf import ReadableBinary
 
 from tests.helpers import bed_lines
+from tests.helpers import damage_block
 from tests.helpers import requires_htslib
 from tests.helpers import tabix
 
@@ -346,6 +348,80 @@ def test_corrupt_input_raises_from_queries(
     with IndexedReader(path, threads=threads) as reader, pytest.raises(OSError):
         for refname in REFERENCES:
             list(reader.query(refname, 0, 10**9))
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+def test_reads_after_an_error_raise_until_a_seek(data_dir: Path, threads: int) -> None:
+    compressed = bed_path(data_dir, IndexFormat.TBI).read_bytes()
+    text = gzip.decompress(compressed)
+    data, after = damage_block(compressed, 2)
+    with BgzfReader(io.BytesIO(data), threads=threads) as reader:
+        good = b""
+        with pytest.raises(OSError):
+            while line := reader.readline():
+                good += line
+        assert good
+        assert text.startswith(good)
+        reads: list[Callable[[], bytes | None]] = [
+            reader.readline,
+            reader.readall,
+            lambda: reader.read(1),
+        ]
+        for read in reads:
+            with pytest.raises(OSError, match="failed earlier"):
+                read()
+        reader.seek(after << 16)
+        rest = reader.readall()
+        assert rest
+        assert text.endswith(rest)
+        reader.seek(0)
+        assert reader.read(len(good)) == good
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+def test_reads_after_seeking_to_a_corrupt_block_raise(data_dir: Path, threads: int) -> None:
+    compressed = bed_path(data_dir, IndexFormat.TBI).read_bytes()
+    _, damaged = damage_block(compressed, 1)
+    data, _ = damage_block(compressed, 2)
+    with BgzfReader(io.BytesIO(data), threads=threads) as reader:
+        assert reader.readline()
+        with pytest.raises(OSError):
+            reader.seek(damaged << 16)
+        with pytest.raises(OSError, match="failed earlier"):
+            reader.readline()
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+def test_a_refused_seek_never_skips_data(data_dir: Path, threads: int) -> None:
+    class Pipe:
+        def __init__(self, data: bytes) -> None:
+            self.buffer: io.BytesIO = io.BytesIO(data)
+
+        def read(self, size: int) -> bytes:
+            return self.buffer.read(size)
+
+    compressed = bed_path(data_dir, IndexFormat.TBI).read_bytes()
+    text = gzip.decompress(compressed)
+    with BgzfReader(Pipe(compressed), threads=threads) as reader:
+        first = reader.readline()
+        with pytest.raises(OSError, match="not seekable"):
+            reader.seek(0)
+        assert first + reader.readall() == text
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+def test_queries_elsewhere_work_after_one_meets_a_corrupt_block(
+    tmp_path: Path, data_dir: Path, lines: list[str], threads: int
+) -> None:
+    path = tmp_path / "damaged.bed.gz"
+    intact = bed_path(data_dir, IndexFormat.TBI)
+    path.write_bytes(damage_block(intact.read_bytes(), 1)[0])
+    shutil.copyfile(f"{intact}.tbi", f"{path}.tbi")
+    with IndexedReader(path, threads=threads) as reader:
+        for _ in range(2):
+            with pytest.raises(OSError):
+                list(reader.query("chr1", 0, 10**9))
+            assert list(reader.query("chr2", 0, 10**9)) == overlapping(lines, "chr2", 0, 10**9)
 
 
 @pytest.mark.parametrize("index", [IndexFormat.TBI, IndexFormat.CSI])

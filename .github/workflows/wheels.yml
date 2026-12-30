@@ -12,7 +12,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  UV_VERSION: 0.12.20
+  UV_VERSION: 0.14.0
 
 jobs:
   build-wheels:
@@ -45,18 +45,20 @@ jobs:
           args: --release --locked --out dist
           sccache: "false"
 
-      - name: Install free-threaded Python 3.14
+      - name: Install free-threaded Python 3.14 and 3.15
         if: runner.os != 'Linux'
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.14t"
+          python-version: |
+            3.14t
+            3.15t
 
-      - name: Build the free-threaded wheel
+      - name: Build the free-threaded wheels
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           target: ${{ matrix.platform.target }}
           manylinux: ${{ matrix.platform.manylinux }}
-          args: --release --locked --out dist --interpreter python3.14t
+          args: --release --locked --out dist --features python,pyo3/abi3t-py315 --interpreter python3.14t --interpreter python3.15t
           sccache: "false"
 
       - name: Upload the wheels
@@ -78,6 +80,8 @@ jobs:
           - { version: "3.11", abi: abi3 }
           - { version: "3.14", abi: abi3 }
           - { version: "3.14t", abi: cp314t }
+          - { version: "3.15", abi: abi3 }
+          - { version: "3.15t", abi: abi3.abi3t }
         platform:
           - { name: manylinux-x86_64, runner: ubuntu-latest, alpine: false }
           - { name: manylinux-aarch64, runner: ubuntu-24.04-arm, alpine: false }

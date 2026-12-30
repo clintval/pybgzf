@@ -2,6 +2,7 @@
 
 import random
 import shutil
+import struct
 import subprocess
 from pathlib import Path
 
@@ -30,6 +31,15 @@ def tabix(*args: str | Path) -> str:
     """Run tabix and return its standard output."""
     result = subprocess.run(["tabix", *map(str, args)], check=True, capture_output=True, text=True)
     return result.stdout
+
+
+def damage_block(data: bytes, number: int) -> tuple[bytes, int]:
+    """Corrupt the data of one BGZF block, counting from 0, and return where the next one starts."""
+    start = end = 0
+    for _ in range(number + 1):
+        start, end = end, end + struct.unpack_from("<H", data, end + 16)[0] + 1
+    damaged = bytes(byte ^ 0xFF for byte in data[start + 30 : start + 60])
+    return data[: start + 30] + damaged + data[start + 60 :], end
 
 
 def bed_lines(seed: int = 7, references: tuple[str, ...] = ("chr1", "chr10", "chr2")) -> list[str]:
