@@ -71,6 +71,7 @@ jobs:
   verify-wheels:
     name: verify-wheels (${{ matrix.platform.name }}, ${{ matrix.python.version }})
     needs: build-wheels
+    if: ${{ !cancelled() }}
     runs-on: ${{ matrix.platform.runner }}
     permissions: {}
     strategy:
@@ -80,7 +81,7 @@ jobs:
           - { version: "3.11", abi: abi3 }
           - { version: "3.14", abi: abi3 }
           - { version: "3.14t", abi: cp314t }
-          - { version: "3.15", abi: abi3 }
+          - { version: "3.15", abi: abi3.abi3t }
           - { version: "3.15t", abi: abi3.abi3t }
         platform:
           - { name: manylinux-x86_64, runner: ubuntu-latest, alpine: false }
